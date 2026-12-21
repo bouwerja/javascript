@@ -1,50 +1,66 @@
-import mysql from 'mysql2/promise';
-import { drizzle } from 'drizzle-orm/mysql2';
-import * as usersSchema from './users.js';
-import * as discordSchema from './discord.js';
-import * as eventLogSchema from './eventLog.js';
+import mysql from "mysql2/promise";
+import { drizzle } from "drizzle-orm/mysql2";
+import { loadDatabaseConfig } from "../config.js";
+import { limitServerQueryTime, withQueryTimeout } from "./limits.js";
+import { createMockPool } from "./mockPool.js";
 
-export const IS_DEV = process.env.NODE_ENV;
+/*
+ * Register every schema file here (import it and spread it into `schema`)
+ * so Drizzle's relational queries know about it.
+ */
+import * as eventLogSchema from "./schema/eventLog.js";
+import * as usersSchema from "./schema/users.js";
+import * as refreshTokensSchema from "./schema/refreshTokens.js";
 
-export const schema = { ...usersSchema, ...discordSchema, ...eventLogSchema };
-
-const mockQuery = async (sqlOrOptions, params = []) => {
-  const isObject = typeof sqlOrOptions === 'object' && sqlOrOptions !== null;
-  const sql = isObject ? sqlOrOptions.sql : sqlOrOptions;
-  const values = isObject ? sqlOrOptions.values || [] : params;
-  const formattedSql = mysql.format(sql, values);
-
-  if (isObject && sqlOrOptions.rowsAsArray) {
-    console.log('\n' + formattedSql);
-    return [[[formattedSql]], []];
-  }
-
-  return [[{ sql: formattedSql, rawSql: sql, values }], []];
-}
-
-const mockPool = {
-  query: mockQuery,
-  execute: mockQuery,
-  getConnection: async () => ({
-    query: mockQuery,
-    execute: mockQuery,
-    beginTransaction: async () => { },
-    commit: async () => { },
-    rollback: async () => { },
-    release: () => { },
-  }),
-  end: async () => { },
+export const schema = {
+  ...eventLogSchema,
+  ...usersSchema,
+  ...refreshTokensSchema,
 };
 
-export const pool =
-  IS_DEV === 'development' ? mockPool
-    : mysql.createPool({
-      host: process.env.DB_HOST || '127.0.0.1',
-      port: Number(process.env.DB_PORT) || 3306,
-      user: process.env.DB_USER || 'root',
-      password: process.env.DB_PASSWORD || '',
-      database: process.env.DB_NAME || 'express_dev_db',
-      connectionLimit: 10,
-    });
+/**
+ * Settings from the env file, checked in src/config.js (loadDatabaseConfig):
+ *   DB_MODE                    mock: SQL is printed instead of run; no database needed
+ *                              (the default when NODE_ENV=development).
+ *                              mysql: a real MySQL connection pool (the default elsewhere).
+ *   DB_CONNECTION_LIMIT        most connections the pool opens
+ *   DB_QUEUE_LIMIT             most requests that may wait for a free connection
+ *   DB_QUERY_TIMEOUT_SECONDS   longest a query may run (see ./limits.js)
+ */
+const settings = loadDatabaseConfig(process.env);
 
-export const db = drizzle(pool, { schema, mode: 'default' });
+export const DB_MODE = settings.mode;
+
+/** Which database the pool connects to, for the health check (never the user or password). */
+export const DB_TARGET = Object.freeze({
+  host: settings.host,
+  port: settings.port,
+  database: settings.database,
+});
+
+/** The pool limits in use, for the startup log and the health check. */
+export const DB_LIMITS = Object.freeze({
+  connectionLimit: settings.connectionLimit,
+  queueLimit: settings.queueLimit,
+  queryTimeoutMs: settings.queryTimeoutMs,
+});
+
+export const pool = DB_MODE === "mock" ? createMockPool() : createMysqlPool(settings);
+
+export const db = drizzle(pool, { schema, mode: "default" });
+
+function createMysqlPool(config) {
+  const mysqlPool = mysql.createPool({
+    host: config.host,
+    port: config.port,
+    database: config.database,
+    user: config.user,
+    password: config.password,
+    connectionLimit: config.connectionLimit,
+    queueLimit: config.queueLimit,
+    waitForConnections: true,
+  });
+
+  limitServerQueryTime(mysqlPool, config.queryTimeoutMs);
+  return withQueryTimeout(mysqlPool, config.queryTimeoutMs);
+}

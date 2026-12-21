@@ -2,12 +2,12 @@
  * INTEGRATION TEST TEMPLATE
  * Copy to tests/<your-name>/integration/<feature>Api.test.js and replace the placeholders.
  */
-import { describe, test, beforeEach, afterEach } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, test, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
 
-import { startTestServer, buildUser } from '../../helpers/index.js';
+import { startTestServer, buildUser } from "../../helpers/index.js";
 
-describe('Users API', () => {
+describe("Users API", () => {
   let api;
 
   beforeEach(async () => {
@@ -18,12 +18,13 @@ describe('Users API', () => {
     await api.close();
   });
 
-  test('describes the expected outcome here', async () => {
+  test("describes the expected outcome here", async () => {
     // Arrange: seed data directly through the model if needed
     const user = await api.models.user.create(buildUser());
 
-    // Act: authenticated by default; pass { auth: false } to test 401s
-    const res = await api.request('GET', `/users/${user.id}`);
+    // Act: signed in as an Admin by default. Pass { role: ROLES.USER } to test 403s
+    // (import ROLES from src/constants/roles.js), or { auth: false } to test 401s.
+    const res = await api.request("GET", `/users/${user.id}`);
 
     // Assert
     assert.equal(res.status, 200);

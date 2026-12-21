@@ -1,11 +1,22 @@
+# Dependencies
 node_modules/
 
-# Environment Files
+# Environment files (keep only the template)
 .env
-.env.development
-.env.test
-.env.production
-.env.local
-
-# Keep template
+.env.*
 !.env.example
+
+# Credentials and tokens for external services
+*.credentials.json
+*.token.json
+
+# Test coverage and logs
+coverage/
+*.log
+npm-debug.log*
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

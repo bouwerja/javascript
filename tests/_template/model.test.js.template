@@ -2,14 +2,14 @@
  * MODEL TEST TEMPLATE
  * Copy to tests/<your-name>/models/<modelName>.test.js and replace the placeholders.
  */
-import { describe, test } from 'node:test';
-import assert from 'node:assert/strict';
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
 
-import { UserModel } from '../../../src/models/userModel.js'; // <- your model
-import { createInMemoryModel, buildUser } from '../../helpers/index.js';
+import { UserModel } from "../../../src/models/userModel.js"; // <- your model
+import { createInMemoryModel, buildUser } from "../../helpers/index.js"; // <- your builder
 
-describe('UserModel', () => {
-  test('describes the expected outcome here', async () => {
+describe("UserModel", () => {
+  test("describes the expected outcome here", async () => {
     // Arrange: a real model with in-memory storage
     const { model, auditLog, rows } = createInMemoryModel(UserModel);
 

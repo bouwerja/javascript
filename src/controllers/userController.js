@@ -1,54 +1,43 @@
-import { NotFoundError, ValidationError } from '../errors.js';
+import { BaseController } from "./baseController.js";
+import { ValidationError } from "../errors.js";
+import { EMAIL_PATTERN } from "../utils/validation.js";
 
-
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-
-export function createUserController({ userModel }) {
-  if (!userModel) {
-    throw new Error('[createUserController] userModel is required');
+/**
+ * Example controller for /users. Like every controller, it extends
+ * BaseController and uses its methods to read requests (this.body,
+ * this.id) and to respond (this.ok, this.created). BaseController records
+ * every request in the controller log.
+ *
+ * Who may call each function is decided in src/constants/access.js and
+ * enforced by protect() in the routes file, not here.
+ */
+export class UserController extends BaseController {
+  constructor({ userModel } = {}) {
+    super("users", { userModel });
   }
 
-  return {
-    async list(req, res) {
-      const users = await userModel.findAll();
-      res.status(200).json({ success: true, data: users });
-    },
-
-    async getById(req, res) {
-      const id = parseId(req.params.id);
-
-      const user = await userModel.findById(id);
-      if (!user) throw new NotFoundError('User');
-
-      res.status(200).json({ success: true, data: user });
-    },
-
-    async create(req, res) {
-      const { name, email } = req.body ?? {};
-
-      if (!isNonEmptyString(name) || !isNonEmptyString(email)) {
-        throw new ValidationError('Name and email are required');
-      }
-      if (!EMAIL_PATTERN.test(email.trim())) {
-        throw new ValidationError('Email address is invalid');
-      }
-
-      const user = await userModel.create({ name, email });
-      res.status(201).json({ success: true, data: user });
-    },
-  };
-}
-
-
-function parseId(raw) {
-  const id = Number(raw);
-  if (!Number.isInteger(id) || id <= 0) {
-    throw new ValidationError('Invalid user id');
+  async list(req, res) {
+    this.ok(res, await this.userModel.findAll());
   }
-  return id;
-}
 
-function isNonEmptyString(value) {
-  return typeof value === 'string' && value.trim().length > 0;
+  async getById(req, res) {
+    this.ok(res, await this.userModel.findById(this.id(req, "user")));
+  }
+
+  async create(req, res) {
+    // Only these fields reach the model, so a client cannot choose its own
+    // role: new users get the default role (src/constants/roles.js).
+    const { name, email, password } = this.body(req, ["name", "email", "password"]);
+
+    this.requireText({ name, email }, ["name", "email"], "Name and email are required");
+    if (!EMAIL_PATTERN.test(email.trim())) {
+      throw new ValidationError("Email address is invalid");
+    }
+    if (password !== undefined && typeof password !== "string") {
+      throw new ValidationError("Password must be a string");
+    }
+
+    // The password is optional: without one, the user cannot sign in yet.
+    this.created(res, await this.userModel.create({ name, email, password }));
+  }
 }
