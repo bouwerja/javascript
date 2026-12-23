@@ -9,7 +9,7 @@ import { createUserRoutes } from "./userRoutes.js";
  *
  * Each resource has its own routes file that returns a Router; mount it below.
  *
- *   sessions  { tokens, refreshTokenSeconds, loginRateLimit } for the /auth routes
+ *   sessions  { tokens, refreshTokenSeconds, loginRateLimit, loginSlowdown } for the /auth routes
  */
 export function createApiRouter({ models, authenticate, rateLimit, sessions }) {
   if (!authenticate) {

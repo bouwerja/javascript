@@ -1,5 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { db, pool } from "../db/index.js";
+import { JOBS_USER_ID } from "../constants/systemUsers.js";
+import { runWithAuditContext } from "../utils/auditContext.js";
 import { configureLoggerFromEnv, logger } from "../utils/logger.js";
 import { formatLocalTime } from "../utils/time.js";
 
@@ -16,6 +18,10 @@ import { formatLocalTime } from "../utils/time.js";
  *           check `signal.aborted` between steps
  *   log     log(message, details?): logger.info, prefixed with the job name and
  *           start time (printed in development, written to LOG_DIR otherwise)
+ *
+ * The task runs as the jobs user: every change it makes through a model is
+ * recorded in event_log with user_id = JOBS_USER_ID (src/constants/systemUsers.js)
+ * and action = "job:<name>". Tasks pass no user to models.
  *
  * The connection pool is closed when the task finishes, so the worker can exit.
  * An error thrown by the task is reported by the scheduler's error handler.
@@ -40,7 +46,9 @@ export async function runJob(name, task) {
   parentPort?.on("message", onMessage);
 
   try {
-    await task({ db, params, signal: controller.signal, log });
+    await runWithAuditContext({ userId: JOBS_USER_ID, action: `job:${name}` }, () =>
+      task({ db, params, signal: controller.signal, log }),
+    );
 
     log(`Completed in ${Date.now() - started} ms.`);
   } finally {

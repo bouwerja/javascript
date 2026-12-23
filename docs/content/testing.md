@@ -166,6 +166,21 @@ describe("Invoices API", () => {
 
 It returns `{ status, body, text, headers }`. The server also gives you `api.models` (to create data directly) and `api.stores` (to look at stored rows and the audit log, for example `api.stores.invoice.rows()`).
 
+To check who a change is recorded against, read the store's audit log. Each entry has `userId`, `action` and `requestId`, as in `event_log`. Add `testUserFor` to the helpers import:
+
+```js
+test("records who created the invoice", async () => {
+  const res = await api.request("POST", "/invoices", { body: buildInvoice() });
+
+  const entry = api.stores.invoice.auditLog.at(-1);
+  assert.equal(entry.userId, testUserFor(ROLES.ADMIN).id); // the user request() signed in as
+  assert.equal(entry.action, "invoices.create");
+  assert.equal(entry.requestId, res.headers.get("x-request-id"));
+});
+```
+
+In model tests there is no request, so `userId`, `action` and `requestId` are `null`. To test a model as a user, wrap the call in `runWithAuditContext({ userId: 7, action: "invoices.create" }, () => ...)` from `src/utils/auditContext.js`.
+
 ## Helpers
 
 Import them all from `tests/helpers/index.js`.

@@ -27,6 +27,7 @@ curl -X POST {{apiUrl}}/auth/login \
 ```json
 {
   "success": true,
+  "code": 200,
   "data": {
     "tokenType": "Bearer",
     "accessToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
@@ -57,6 +58,8 @@ curl -X POST {{apiUrl}}/auth/refresh \
 ```
 
 The response looks exactly like the sign-in response. The old refresh token stops working; keep the new one.
+
+A refresh token works **once**. If one comes back after it has been used, someone may have copied it, so every session of that user is ended and the user must sign in again. This also happens when two requests send the same token at the same moment: one gets new tokens, the other is refused, and then both sessions end. A client should therefore send each refresh token once, and never refresh from two places at the same time (for example, two browser tabs sharing one token).
 
 ## Sign out
 
@@ -140,9 +143,12 @@ With `AUTH_DEV_BYPASS=true`, requests with no `Authorization` header, or with `B
 
 - Passwords are hashed with scrypt, with settings from the OWASP Password Storage Cheat Sheet. The hash never leaves `UserModel` and is hidden in the audit log.
 - Access tokens are checked for their signature, algorithm, type, issuer (`JWT_ISSUER`), audience (`JWT_AUDIENCE`) and expiry.
-- Refresh tokens work once, and only a hash of each is stored, so a copy of the database cannot be used to sign in.
+- Refresh tokens work once, and only a hash of each is stored, so a copy of the database cannot be used to sign in. A token is marked used with a conditional update (`WHERE used_at IS NULL`), so of two requests using it at the same moment, exactly one succeeds and the user's sessions are then ended, the new one included.
+- Signing out everywhere (after a password change, or when a used token comes back) revokes all the user's refresh tokens with one `UPDATE` in one transaction: either every session ends or none does.
+- Password guessing is limited per IP address and email (`LOGIN_RATE_LIMIT_*`), and slowed per account from every address (`LOGIN_SLOWDOWN_*`), without ever locking the account. See [Rate limiting](rate-limiting#the-per-account-slowdown).
 - Expired refresh tokens are deleted every night by a [scheduled job](scheduled-jobs#the-built-in-job).
 - Every sign-in, refresh and sign-out is recorded in the [controller log](logging#the-controller-log) with the user it was for. Failed sign-ins are recorded as well, without the email address that was tried.
+- The refresh tokens each one creates, uses or revokes are recorded in `event_log` as that user's changes (`auth.login`, `auth.refresh`, `auth.logout`). A failed sign-in changes nothing, so it adds no audit row.
 
 ## Adding another kind of token
 

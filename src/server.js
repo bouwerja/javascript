@@ -60,6 +60,16 @@ async function bootstrap() {
       `${config.apiTokens.length} static API token(s).`,
   );
 
+  const { afterFailures, maxDelaySeconds } = config.loginSlowdown;
+  if (maxDelaySeconds > 0) {
+    logger.info(
+      `[Auth] Sign-in slowdown: after ${afterFailures} failed sign-ins in a row, an account ` +
+        `waits up to ${maxDelaySeconds} s between attempts (never locked).`,
+    );
+  } else {
+    logger.warn("[Auth] Sign-in slowdown disabled (LOGIN_SLOWDOWN_MAX_SECONDS=0).");
+  }
+
   const { max, windowMs } = config.rateLimit;
   if (max > 0) {
     const proxies = config.trustProxy > 0 ? `, trusting ${config.trustProxy} proxy hop(s)` : "";

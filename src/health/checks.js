@@ -65,6 +65,11 @@ export function checkConfiguration({ config, database }) {
     logDir: config.logDir,
     rateLimit: describeRateLimit(config.rateLimit),
     loginRateLimit: describeRateLimit(config.loginRateLimit),
+    loginSlowdown: config.loginSlowdown && {
+      enabled: config.loginSlowdown.maxDelaySeconds > 0,
+      afterFailures: config.loginSlowdown.afterFailures,
+      maxDelaySeconds: config.loginSlowdown.maxDelaySeconds,
+    },
     authentication: {
       developmentBypass: Boolean(config.authDevBypass),
       staticApiTokens: config.apiTokens?.length ?? 0,

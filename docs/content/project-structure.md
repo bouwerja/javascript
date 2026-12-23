@@ -35,7 +35,7 @@ files: src/, tests/, docs/
 │   ├── routes/
 │   │   ├── index.js         Mounts every resource; decides what is public
 │   │   └── <name>Routes.js  One router per resource
-│   └── utils/               Logger, passwords, tokens, time, input validation
+│   └── utils/               Logger, audit context, passwords, tokens, time, input validation
 ├── tests/
 │   ├── helpers/             In-memory models, test server, test data builders
 │   ├── _template/           Starting points for new test files
@@ -78,4 +78,5 @@ These are the framework itself. Change them only when you mean to change how eve
 - everything in `src/middleware/`
 - `src/models/baseModel.js` and `src/controllers/baseController.js`
 - `src/utils/logger.js` and `src/utils/holdStartupOutput.js`, which must stay the first import in `src/server.js`
+- `src/utils/auditContext.js`, which tells the audit log who made each change
 - `tests/helpers/` (adding a builder to `builders.js` is expected)

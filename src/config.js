@@ -27,6 +27,13 @@ export const DEFAULT_RATE_LIMIT = Object.freeze({ max: 100, windowMs: 60_000 });
 /** Used only when LOGIN_RATE_LIMIT_MAX or LOGIN_RATE_LIMIT_WINDOW_SECONDS is missing. */
 export const DEFAULT_LOGIN_RATE_LIMIT = Object.freeze({ max: 10, windowMs: 900_000 });
 
+/**
+ * Used only when LOGIN_SLOWDOWN_AFTER_FAILURES or LOGIN_SLOWDOWN_MAX_SECONDS
+ * is missing: after 5 failed sign-ins in a row, an account waits 1 s, 2 s,
+ * 4 s ... up to 5 minutes between attempts (see src/utils/loginSlowdown.js).
+ */
+export const DEFAULT_LOGIN_SLOWDOWN = Object.freeze({ afterFailures: 5, maxDelaySeconds: 300 });
+
 export const MIN_JWT_SECRET_LENGTH = 32;
 
 export const DB_MODES = Object.freeze(["mock", "mysql"]);
@@ -100,6 +107,20 @@ export function loadConfig(env = process.env) {
           DEFAULT_LOGIN_RATE_LIMIT.windowMs / 1000,
           { min: 1 },
         ) * 1000,
+    }),
+    loginSlowdown: Object.freeze({
+      afterFailures: parseInteger(
+        "LOGIN_SLOWDOWN_AFTER_FAILURES",
+        env.LOGIN_SLOWDOWN_AFTER_FAILURES,
+        DEFAULT_LOGIN_SLOWDOWN.afterFailures,
+        { min: 1, max: 1000 },
+      ),
+      maxDelaySeconds: parseInteger(
+        "LOGIN_SLOWDOWN_MAX_SECONDS",
+        env.LOGIN_SLOWDOWN_MAX_SECONDS,
+        DEFAULT_LOGIN_SLOWDOWN.maxDelaySeconds,
+        { min: 0, max: 86_400 },
+      ),
     }),
     jwt: Object.freeze({
       secret: jwtSecret,

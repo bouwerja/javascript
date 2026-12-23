@@ -1,7 +1,7 @@
 ---
 title: Controllers
-summary: Controllers turn a request into a model call and a JSON response. Every controller extends BaseController, which reads requests, sends responses and records each request in the controller log.
-files: src/controllers/baseController.js, src/controllers/userController.js, src/utils/validation.js
+summary: Controllers turn a request into a model call and a JSON response. Every controller extends BaseController, which reads requests, sends responses, records each request in the controller log and tells the audit log who made each change.
+files: src/controllers/baseController.js, src/controllers/userController.js, src/utils/validation.js, src/utils/auditContext.js
 ---
 
 ## The shape of a controller
@@ -52,9 +52,9 @@ For a static API token, `currentUser(req).id` is `null` (the Service role has no
 
 | Method | Sends |
 |---|---|
-| `this.ok(res, data)` | `200` with `{ "success": true, "data": ... }` |
-| `this.created(res, data)` | `201` with `{ "success": true, "data": ... }` |
-| `this.noContent(res)` | `204`, no body |
+| `this.ok(res, data)` | `200` with `{ "success": true, "code": 200, "data": ... }` |
+| `this.created(res, data)` | `201` with `{ "success": true, "code": 201, "data": ... }` |
+| `this.noContent(res)` | `204`, no body (HTTP allows none, so there is no `code` either) |
 
 For a failure, **throw** an error from `src/errors.js` instead of responding; see [Errors](errors). There is no `this.fail()` on purpose.
 
@@ -62,14 +62,28 @@ For a failure, **throw** an error from `src/errors.js` instead of responding; se
 
 Every request a controller handles is written to the controller log, with no code in the controller: method, path, status, time taken, user, IP address and the controller function. See [Logging](logging#the-controller-log) for the file and how to search it.
 
-Requests to the sign-in routes have no signed-in user. To record which user such a request acted for, call `this.identify(res, user)`, as `AuthController` does after a successful sign-in:
+Every response from a controller also carries an `X-Request-Id` header: the id of its line in the controller log.
+
+## Who made a change
+
+Each handler runs inside an audit context holding the signed-in user, the controller function (`invoices.create`) and the request id. Every change a model makes while handling the request is recorded in `event_log` with those three values. You pass no user to the model:
+
+```js
+async create(req, res) {
+  // event_log gets user_id = the signed-in user, action = "invoices.create"
+  this.created(res, await this.invoiceModel.create(this.body(req, ["number"])));
+}
+```
+
+Requests to the sign-in routes have no signed-in user. Call `this.identify(res, user)` **as soon as you know who it is, before any change**. It records the user in the request log and, for every change after it, in the audit log. `AuthController` does this straight after checking the password:
 
 ```js src/controllers/authController.js
 const user = await this.userModel.verifyCredentials(email, password);
-this.identify(res, user);
+this.identify(res, user); // before issue(), so the new refresh token is recorded as this user's
+const refresh = await this.refreshTokenModel.issue(user.id, this.refreshTokenSeconds);
 ```
 
-Every response from a controller also carries an `X-Request-Id` header: the id of its line in the controller log.
+`identify()` never replaces a signed-in user in the audit log. See [Models](models#who-made-the-change) for what each kind of caller is recorded as.
 
 ## Connecting a controller to routes
 
@@ -88,7 +102,7 @@ For public routes, such as signing in, use `controller.handlers()` instead of `p
 - **Pick the fields you accept** with `this.body()`. Never pass `req.body` to a model: a client could set any column, such as its own role.
 - **Throw; do not send error responses yourself.**
 - **Do not check for `null`.** Models throw `NotFoundError` when something is missing.
-- **Do not check roles here.** `protect()` does that before the handler runs. Checking *which record* a user may see is different; see below.
+- **Do not check roles here.** `protect()` does that before the handler runs. Checking **which record** a user may see is different; see below.
 
 ## Validation helpers
 

@@ -53,7 +53,7 @@ curl -s {{baseUrl}}/health | jq
     },
     "schema": {
       "status": "pass",
-      "message": "All 3 tables and 20 columns the code uses exist.",
+      "message": "All 3 tables and 23 columns the code uses exist.",
       "durationMs": 2.3,
       "details": { "missingTables": [], "missingColumns": [], "tables": [] }
     }

@@ -8,14 +8,22 @@ import { AuthController } from "../controllers/authController.js";
  * but every request is still recorded in the controller log.
  *
  * POST /auth/login also has its own stricter rate limit (LOGIN_RATE_LIMIT_*),
- * counted per IP address and email.
+ * counted per IP address and email, and AuthController slows repeated failed
+ * sign-ins to one account from any address (LOGIN_SLOWDOWN_*).
  */
-export function createAuthRoutes({ models, tokens, refreshTokenSeconds, loginRateLimit }) {
+export function createAuthRoutes({
+  models,
+  tokens,
+  refreshTokenSeconds,
+  loginRateLimit,
+  loginSlowdown,
+}) {
   const auth = new AuthController({
     userModel: models.user,
     refreshTokenModel: models.refreshToken,
     tokens,
     refreshTokenSeconds,
+    loginSlowdown,
   }).handlers();
 
   const router = Router();

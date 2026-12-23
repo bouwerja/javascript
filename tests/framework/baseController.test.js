@@ -163,8 +163,11 @@ describe("responding", () => {
     controller.created(created, { id: 2 });
     controller.noContent(empty);
 
-    assert.deepEqual([ok.statusCode, ok.body], [200, { success: true, data: { id: 1 } }]);
-    assert.deepEqual([created.statusCode, created.body], [201, { success: true, data: { id: 2 } }]);
+    assert.deepEqual([ok.statusCode, ok.body], [200, { success: true, code: 200, data: { id: 1 } }]);
+    assert.deepEqual(
+      [created.statusCode, created.body],
+      [201, { success: true, code: 201, data: { id: 2 } }],
+    );
     assert.deepEqual([empty.statusCode, empty.body], [204, undefined]);
   });
 });

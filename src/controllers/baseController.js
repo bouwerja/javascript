@@ -7,6 +7,7 @@ import {
   UnauthorizedError,
   ValidationError,
 } from "../errors.js";
+import { identifyAuditUser, runWithAuditContext } from "../utils/auditContext.js";
 import { logger } from "../utils/logger.js";
 import { isNonEmptyString, parseId } from "../utils/validation.js";
 
@@ -30,13 +31,19 @@ import { isNonEmptyString, parseId } from "../utils/validation.js";
  *
  * Receiving requests:   body(), query(), id(), currentUser(), requireText()
  * Responding:           ok(), created(), noContent()
- * Request log:          identify() for public routes such as signing in
+ * Who is acting:        identify() for public routes such as signing in
  *
  * Routes get the handlers from protect(controller, ACCESS.x) or, for public
  * routes, controller.handlers(). Each handler records its request in the
  * controller log (logger.request): method, path, status, time taken, user,
  * IP address, request id and the controller function. Every response also
  * carries the request id in an X-Request-Id header.
+ *
+ * Each handler also runs inside an audit context (src/utils/auditContext.js)
+ * holding the signed-in user, the controller function ("invoices.create")
+ * and the request id. Every change a model makes while handling the request
+ * is recorded in event_log with those three values; models need no user
+ * argument.
  */
 export class BaseController {
   /**
@@ -114,29 +121,32 @@ export class BaseController {
 
   /* ---------- Responding ---------- */
 
-  /** 200 with { success: true, data }. */
+  /** 200 with { success: true, code: 200, data }. */
   ok(res, data) {
-    res.status(200).json({ success: true, data });
+    sendSuccess(res, 200, data);
   }
 
-  /** 201 with { success: true, data }, after creating something. */
+  /** 201 with { success: true, code: 201, data }, after creating something. */
   created(res, data) {
-    res.status(201).json({ success: true, data });
+    sendSuccess(res, 201, data);
   }
 
-  /** 204 with no body. */
+  /** 204 with no body (HTTP does not allow a body with 204, so there is no `code` either). */
   noContent(res) {
     res.status(204).end();
   }
 
   /**
-   * Records who a request acted for, in the request log, when there is no
-   * signed-in user: for example signing in. Requests with a token are
-   * recorded with their user automatically.
+   * Records who a request acts for when there is no signed-in user: for
+   * example signing in. The user goes into the request log and, for every
+   * change made after this call, into the audit log (event_log.user_id).
+   * Call it as soon as the user is known, before the changes. Requests with
+   * a token are recorded with their user automatically.
    */
   identify(res, user) {
     res.locals ??= {};
     res.locals.requestLogUser = user ? { id: user.id ?? null, roleId: user.roleId ?? null } : null;
+    identifyAuditUser(user?.id ?? null);
   }
 
   /* ---------- Wiring (used by routes and protect()) ---------- */
@@ -161,9 +171,10 @@ export class BaseController {
 
   /**
    * The Express handlers, one per handler name: each is bound to this
-   * controller and records its request in the controller log. An optional
-   * guard(req, handlerName) runs first; protect() uses it for the role check,
-   * so refused requests are recorded too.
+   * controller, records its request in the controller log and runs inside
+   * the request's audit context. An optional guard(req, handlerName) runs
+   * first; protect() uses it for the role check, so refused requests are
+   * recorded too.
    */
   handlers({ guard } = {}) {
     return Object.freeze(
@@ -177,13 +188,17 @@ export class BaseController {
 
     return async (req, res, next) => {
       recordRequest(req, res, action);
-      try {
-        await guard?.(req, name);
-        return await method(req, res, next);
-      } catch (err) {
-        res.locals.requestError = err;
-        throw err;
-      }
+      const context = { userId: req.user?.id ?? null, action, requestId: req.id };
+
+      return runWithAuditContext(context, async () => {
+        try {
+          await guard?.(req, name);
+          return await method(req, res, next);
+        } catch (err) {
+          res.locals.requestError = err;
+          throw err;
+        }
+      });
     };
   }
 }
@@ -245,6 +260,14 @@ function describeError(error, status) {
 }
 
 /* ---------- Helpers (module-private) ---------- */
+
+/**
+ * The success shape. `code` repeats the HTTP status, as in error responses
+ * (src/middleware/errorHandler.js), so clients can read it from the body.
+ */
+function sendSuccess(res, code, data) {
+  res.status(code).json({ success: true, code, data });
+}
 
 function requiredMessage(fields) {
   const list =

@@ -33,7 +33,7 @@ curl {{baseUrl}}/health
 | `email` | Yes | Not case-sensitive |
 | `password` | Yes | |
 
-`200` with a session (the tokens and the user); see [Sign in](authentication#sign-in). `401` "Invalid email or password" if either is wrong. `400` "Email and password are required" if either is missing.
+`200` with a session (the tokens and the user); see [Sign in](authentication#sign-in). `401` "Invalid email or password" if either is wrong. `400` "Email and password are required" if either is missing. `429` with `Retry-After` when the [sign-in limit](rate-limiting#the-sign-in-limit) is reached, or when the account has failed too often and must wait ("Too many failed sign-ins. Please wait 4 seconds and try again.").
 
 ## POST /auth/refresh
 
@@ -60,6 +60,7 @@ curl {{apiUrl}}/account -H "Authorization: Bearer <accessToken>"
 ```json
 {
   "success": true,
+  "code": 200,
   "data": { "id": 7, "name": "Alex", "email": "alex@example.com", "roleId": 2, "createdAt": "2026-12-01T08:00:00.000Z" }
 }
 ```
@@ -78,6 +79,7 @@ curl {{apiUrl}}/account -H "Authorization: Bearer <accessToken>"
 ```json
 {
   "success": true,
+  "code": 200,
   "data": [
     { "id": 7, "name": "Alex", "email": "alex@example.com", "roleId": 2, "createdAt": "2026-12-01T08:00:00.000Z" }
   ]

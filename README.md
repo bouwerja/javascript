@@ -35,7 +35,7 @@ A reusable starting point for Node.js APIs, built with **Express 5**, **Drizzle 
 | Health | `GET /health` tests every part of the application (server, settings, database, migrations, sign-in, logging, scheduler, memory, event loop) and answers `200` only when all of them work, `503` with the reasons otherwise |
 | Logging | One logger: the console in development; in every other environment, nothing on the console and daily JSON files in `LOG_DIR`, outside the application folder |
 | Errors | `AppError` classes that map to HTTP status codes; one error handler that never leaks internal details |
-| Data | `BaseModel` with find, insert, update and delete, each audited to an `event_log` table in the same transaction |
+| Data | `BaseModel` with find, insert, update and delete, each audited to an `event_log` table in the same transaction, with the user, controller function or job, and request id that made the change |
 | Authentication | Email and password sign-in with short-lived JWT access tokens (via `jose`) and single-use refresh tokens, deleted every night once expired; static API tokens for machine callers; a development bypass that is refused in production |
 | Roles | Every user has one role id; each controller function has a list of allowed roles in `src/constants/access.js`, checked on every request |
 | Jobs | Bree scheduler; each job runs in its own worker thread with its own connection pool and cancellation support |
@@ -101,7 +101,7 @@ A reusable starting point for Node.js APIs, built with **Express 5**, **Drizzle 
 │   ├── jobs/
 │   │   ├── index.js           Starts and stops the Bree scheduler
 │   │   ├── list.js            The schedule: which task runs when
-│   │   ├── runJob.js          Wrapper every task uses (db, params, cancellation, logging)
+│   │   ├── runJob.js          Wrapper every task uses (db, params, cancellation, logging, the jobs user)
 │   │   └── tasks/             One file per scheduled task (deleteExpiredRefreshTokens.js runs nightly)
 │   ├── middleware/            Authentication, role checks, rate limiting and the error handler
 │   ├── models/
@@ -110,7 +110,7 @@ A reusable starting point for Node.js APIs, built with **Express 5**, **Drizzle 
 │   ├── routes/
 │   │   ├── index.js           API router: public routes, authentication, resource mounts
 │   │   └── <name>Routes.js    One router per resource
-│   └── utils/                 Shared helpers: logger, passwords, tokens (JWT), time formatting, input validation
+│   └── utils/                 Shared helpers: logger, audit context, passwords, tokens (JWT), time formatting, input validation
 ├── tests/
 │   ├── README.md              How to write and run tests
 │   ├── helpers/               In-memory models, test server, builders, HTTP mocks
@@ -142,11 +142,11 @@ server.js ─► app.js ─► routes/index.js ─► <name>Routes.js ─► rol
 Every response uses one of two shapes:
 
 ```json
-{ "success": true, "data": { "id": 1, "name": "Example" } }
-{ "success": false, "error": { "message": "User not found" } }
+{ "success": true, "code": 200, "data": { "id": 1, "name": "Example" } }
+{ "success": false, "code": 404, "error": { "message": "User not found" } }
 ```
 
-In development, error responses also include `error.stack`.
+`code` always repeats the HTTP status of the response (`201` after creating something, `400`, `401`, `403`, `404`, `409`, `429`, `500` or `503` for errors); it is never a database error code. `204` responses have no body. `this.ok()` and `this.created()` in `BaseController`, and the error handler, build these shapes. In development, error responses also include `error.stack`.
 
 ## Conventions
 
@@ -156,6 +156,7 @@ In development, error responses also include `error.stack`.
 - Override `toRecord(row)` to list exactly which fields leave the model.
 - Keep data rules (trimming, lower-casing, allowed values) in module-private helpers and throw `ValidationError` when input is invalid.
 - Write through `insertRecord`, `updateRecord`, `deleteRecord` and `deleteRecords` so every change is audited. Pass `{ conflictMessage }` to control the 409 message on duplicate keys.
+- Never pass a user to a model to record who made a change. The audit row gets it from the audit context (see [The audit log](#the-audit-log)).
 - Write custom reads against `this.db`, wrapped in `this.runQuery(() => ...)`, when `findById` and `findAll` are not enough (see `UserModel.findByEmail` and `search`). `runQuery` turns database failures into `ConflictError`, `DatabaseTimeoutError`, `DatabaseBusyError` or `DatabaseError`.
 - Register a model in `src/register.js` if routes need it.
 
@@ -170,12 +171,28 @@ The storage methods never return `null`:
 | `findRowsBy({ id })` | The matching raw rows, without `toRecord()`; for use inside models only | `DatabaseError` |
 | `insertRecord(payload)` | The inserted record | `ConflictError` on a duplicate key, otherwise `DatabaseError` |
 | `updateRecord(id, payload)` | The updated record | `NotFoundError`, `ConflictError` or `DatabaseError` |
+| `updateRecordIf(id, { usedAt: null }, payload)` | `true` if the row still matched the criteria and was updated, `false` if not. The check is part of the `UPDATE`, so of two simultaneous calls exactly one gets `true` | `ConflictError` or `DatabaseError` |
+| `updateRecordsBy({ userId }, payload)` | The number of rows updated, with one `UPDATE` in one transaction and one audit row each. Refuses empty criteria | `DatabaseError` |
 | `deleteRecord(id)` | Nothing | `NotFoundError` or `DatabaseError` |
 | `deleteRecords([id, ...])` | The number deleted; ids that do not exist are skipped. One transaction, one audit row per deleted row; pass at most a few thousand ids at a time | `DatabaseError` |
 
 Follow the same rule in your own model methods: when something is missing, throw `NotFoundError` rather than returning `null`.
 
 List fields that must never appear in the audit log in `sensitiveFields`, for example `super(db, table, { resourceName: "User", sensitiveFields: ["passwordHash"] })`. The audit log then shows `"[REDACTED]"` for them, so it still records that they changed.
+
+#### The audit log
+
+Each `event_log` row records what changed (`db_schema`, `table_name`, `operation_type`, `primary_key_id`, `change_data`) and who changed it:
+
+| Column | Request from a signed-in user | Static API token | Scheduled job | Script or other code |
+|---|---|---|---|---|
+| `user_id` | The user's id | `NULL` | `0` (`JOBS_USER_ID`) | `NULL` |
+| `action` | `invoices.create` | `invoices.create` | `job:<name>` | `NULL` |
+| `request_id` | The `X-Request-Id` | The `X-Request-Id` | `NULL` | `NULL` |
+
+No model method takes a user. `BaseController` runs every handler inside an audit context (`src/utils/auditContext.js`, built on Node's `AsyncLocalStorage`), and `runJob()` runs every task inside one as `JOBS_USER_ID`. `BaseModel` reads the context when it writes the audit row. The context follows each request through every `await`, so requests running at the same time never mix. Sign-in routes have no signed-in user, so they record the user as soon as it is known: `login` calls `this.identify(res, user)` before it stores the refresh token, and `RefreshTokenModel` records the token's user as soon as a token matches.
+
+`JOBS_USER_ID` (`src/constants/systemUsers.js`) is `0` because MySQL never gives 0 to a row it numbers itself, so a job's change can never be mistaken for a person's. Indexes on `(user_id, event_date)` and `request_id` keep "what did user 7 change on this day" and "what did this request change" fast.
 
 ### Controllers (`src/controllers/`)
 
@@ -197,7 +214,7 @@ export class InvoiceController extends BaseController {
 - Respond with `this.ok(res, data)`, `this.created(res, data)` or `this.noContent(res)`. For failures, throw an error from `src/errors.js`; Express 5 forwards it to the error handler.
 - Every public method is a request handler and needs an access list; put helpers in `#private` methods.
 - Do not check model results for `null`: models throw `NotFoundError` themselves.
-- `BaseController` records every request it handles in the controller log (method, path, status, time taken, user, IP address) and sends the request id in an `X-Request-Id` header. Public routes such as sign-in call `this.identify(res, user)` to record who they acted for. See [Logging](#logging).
+- `BaseController` records every request it handles in the controller log (method, path, status, time taken, user, IP address) and sends the request id in an `X-Request-Id` header. It also sets the audit context, so every change the request makes is recorded in `event_log` with the user, the controller function and the request id. Public routes such as sign-in call `this.identify(res, user)` as soon as they know the user, before any change. See [Logging](#logging) and [The audit log](#the-audit-log).
 - In controller tests, create the class with an in-memory model and call its methods directly: `new UserController({ userModel })`.
 
 ### Routes (`src/routes/`)
@@ -302,6 +319,7 @@ Each client, identified by IP address, may make `RATE_LIMIT_MAX` requests every 
 - Behind a load balancer or reverse proxy, set `TRUST_PROXY=1` (or the number of proxies). Otherwise every request appears to come from the proxy, and all clients share one limit.
 - Only set `TRUST_PROXY` when a proxy is really in front of the app: clients can forge the `X-Forwarded-For` header the proxy setting relies on.
 - `POST /auth/login` also has its own stricter limit, `LOGIN_RATE_LIMIT_MAX` attempts per `LOGIN_RATE_LIMIT_WINDOW_SECONDS` (default 10 per 15 minutes). It is counted per IP address *and* email, so people sharing an office IP address do not use up each other's attempts.
+- Failed sign-ins to one account are also slowed, from every IP address: see `LOGIN_SLOWDOWN_*` under [How it protects users](#how-it-protects-users).
 - Counts are kept in memory, so they reset when the app restarts, and each process counts separately. This suits the single PM2 process in `ecosystem.config.cjs`. If you run several processes or servers, move the counts to a shared store such as Redis.
 
 ### Logging (`src/utils/logger.js`)
@@ -321,7 +339,7 @@ The second argument is optional and can be an error or any value; errors are log
 
 ### Constants and helpers
 
-- `src/constants/` holds values shared across the app: the roles, the access lists and `JOBS_USER_ID`.
+- `src/constants/` holds values shared across the app: the roles, the access lists and `JOBS_USER_ID` (the user scheduled jobs' changes are recorded against).
 - `src/utils/time.js` formats dates in `APP_TIMEZONE` (default Africa/Johannesburg).
 
 ## Health check
@@ -353,7 +371,7 @@ Where logs go depends only on `NODE_ENV`:
 
 - **`LOG_DIR` is required.** The server refuses to start if it is missing, is not an absolute path, or is inside the application folder. Deployments replace the application folder, so logs kept inside it would be lost or archived with the old version. The folder is created if it does not exist; the server refuses to start if it cannot be created or written to.
 - **Files contain one JSON object per line:** `time` (ISO 8601, UTC), `level`, `message`, `details` (when given) and `pid`. Search them with `grep`, or with `jq`, for example `jq 'select(.level=="error")' 2026-12-21.log`.
-- **Requests have their own file.** Every request a controller handles is recorded by `BaseController` in `controller-2026-12-21.log`, next to the main log (in development, as one console line): `requestId`, `method`, `path` (without the query string), `status`, `durationMs`, `action` (for example `users.getById`), `user` (`{ id, roleId }` or `null`), `ip`, and for failures the error's name (and a client error's message). To see everything user 7 did: `jq -c 'select(.user.id == 7)' controller-2026-12-21.log`. A 500's full error is in the main log, under the same request id. Requests refused before reaching a controller (no valid token, over the rate limit, unknown URL) and `/health` are not in this file.
+- **Requests have their own file.** Every request a controller handles is recorded by `BaseController` in `controller-2026-12-21.log`, next to the main log (in development, as one console line): `requestId`, `method`, `path` (without the query string), `status`, `durationMs`, `action` (for example `users.getById`), `user` (`{ id, roleId }` or `null`), `ip`, and for failures the error's name (and a client error's message). To see everything user 7 did: `jq -c 'select(.user.id == 7)' controller-2026-12-21.log`. A 500's full error is in the main log, under the same request id, and the records the request changed are in `event_log` with the same `request_id` (see [The audit log](#the-audit-log)). Requests refused before reaching a controller (no valid token, over the rate limit, unknown URL) and `/health` are not in this file.
 - **Nothing reaches the console outside development.** The logger also takes over `console.*` and Node's warnings, so output from dependencies and stray `console.log` calls goes to the log files, marked `[console]` and `[Process]`. Output printed while the application is still loading is held back until `LOG_DIR` has been read (`src/utils/holdStartupOutput.js`, which must stay the first import in `src/server.js`).
 - **One exception:** if the server cannot start and has no usable `LOG_DIR` (for example, it is missing), it prints the reason as one line on stderr, since there is nowhere else to record it. The line contains the error message only. A process that crashes while Node is still loading the code, before any of the application runs (for example, a syntax error), is also reported on stderr by Node itself.
 - **Scheduled jobs** log through the same logger; each worker thread sets up its own copy from the same settings.
@@ -385,6 +403,7 @@ A session looks like this:
 ```json
 {
   "success": true,
+  "code": 200,
   "data": {
     "tokenType": "Bearer",
     "accessToken": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
@@ -400,10 +419,11 @@ A session looks like this:
 
 - **Passwords** are hashed with scrypt (`src/utils/passwords.js`), using settings from the OWASP Password Storage Cheat Sheet, and must be 12 to 128 characters. The hash never leaves `UserModel` and is hidden in the audit log.
 - **Login** gives the same error, after the same amount of work, whether the email is unknown, has no password, or the password is wrong, so it does not reveal which emails have accounts.
+- **Password guessing** is limited per IP address and email (`LOGIN_RATE_LIMIT_*`) and slowed per account from every address (`LOGIN_SLOWDOWN_*`): after 5 failures in a row, the account waits 1, 2, 4 ... seconds between attempts, up to 5 minutes, and gets `429` with `Retry-After` if it tries sooner. The account is never locked, and addresses it has signed in from in the last 30 days are not slowed, so an attacker cannot keep its owner out. Unknown emails are slowed the same way.
 - **Access tokens** are checked for signature, algorithm, type, issuer (`JWT_ISSUER`), audience (`JWT_AUDIENCE`) and expiry. Because the user is loaded from the database on every request, a role change or a deleted user takes effect immediately.
-- **Refresh tokens** work once. If one that was already exchanged is presented again, it was probably copied, so every session of that user is ended. A signed-out token is simply refused.
+- **Refresh tokens** work once. If one that was already exchanged is presented again, it was probably copied, so every session of that user is ended. A token is marked used with a conditional update (`WHERE used_at IS NULL AND revoked_at IS NULL`), so when two requests use the same token at the same moment, exactly one succeeds and both sessions are then ended: the replacement token is stored before the old one is claimed, so the revocation always catches it. A signed-out token is simply refused.
 - **Expired refresh tokens are deleted** every night at 02:30 (`APP_TIMEZONE`) by the `delete-expired-refresh-tokens` job, whether they were used, revoked or neither. They can never be used again, so keeping them would only store who signed in and when. Each deletion is written to the audit log. The job needs `SCHEDULER_ENABLED=true`; outside development the server logs a warning at startup when it is off.
-- **Changing a password** ends every session. Access tokens already issued stay valid until they expire, which is why they are short-lived.
+- **Changing a password** ends every session, with one `UPDATE` in one transaction, so either every session ends or none does. Access tokens already issued stay valid until they expire, which is why they are short-lived.
 
 ### Creating the first admin
 
@@ -463,7 +483,7 @@ await runJob("send-daily-report", async ({ db, params, signal, log }) => {
 });
 ```
 
-Jobs run only when `SCHEDULER_ENABLED=true`. Cron times use `APP_TIMEZONE`. Values in the job's `worker.workerData` (in `list.js`) arrive as `params`.
+Jobs run only when `SCHEDULER_ENABLED=true`. Cron times use `APP_TIMEZONE`. Values in the job's `worker.workerData` (in `list.js`) arrive as `params`. Every change a task makes through a model is recorded in `event_log` as `user_id = 0` (`JOBS_USER_ID`) and `action = "job:<name>"`; pass no user to models.
 
 ## Configuration
 
@@ -490,6 +510,8 @@ All settings are environment variables. `.env.example` lists them with placehold
 | `JWT_REFRESH_TOKEN_DAYS` | `7` | Refresh token lifetime (1 to 365) |
 | `LOGIN_RATE_LIMIT_MAX` | `10` | Sign-in attempts per IP address and email per window; `0` turns it off |
 | `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `900` | Length of the sign-in rate-limit window |
+| `LOGIN_SLOWDOWN_AFTER_FAILURES` | `5` | Failed sign-ins in a row an account may have, from any IP address, before its attempts are slowed |
+| `LOGIN_SLOWDOWN_MAX_SECONDS` | `300` | Longest wait between attempts for a slowed account (1, 2, 4 ... seconds up to this); `0` turns the slowdown off |
 | `SCHEDULER_ENABLED` | `false` | Run scheduled jobs, including the nightly deletion of expired refresh tokens. Set to `true` in production |
 | `DB_MODE` | `mock` in development, otherwise `mysql` | `mock` logs SQL; `mysql` connects |
 | `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | local defaults | MySQL connection |
@@ -509,7 +531,7 @@ These are read by tools rather than the app:
 ## Database and migrations
 
 - Table definitions live in `src/db/schema/`, one file per table or group of related tables, and are registered in `src/db/index.js`.
-- `event_log` (`src/db/schema/eventLog.js`) must exist in every database: `BaseModel` writes an audit row there for every change.
+- `event_log` (`src/db/schema/eventLog.js`) must exist in every database: `BaseModel` writes an audit row there for every change, with the user, action and request id that made it (see [The audit log](#the-audit-log)).
 - `users` and `refresh_tokens` are needed for signing in. Refresh tokens are deleted with their user, and every night once they have expired; the index on `refresh_tokens.expires_at` keeps that deletion fast.
 - Migrations are generated by drizzle-kit into `drizzle/`. Commit that folder.
 

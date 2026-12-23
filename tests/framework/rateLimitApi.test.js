@@ -31,6 +31,7 @@ describe("Rate limiting", () => {
     assert.equal(second.status, 200);
     assert.equal(third.status, 429);
     assert.equal(third.body.success, false);
+    assert.equal(third.body.code, 429);
     assert.match(third.body.error.message, /Too many requests/);
     assert.ok(Number(third.headers.get("retry-after")) > 0);
   });

@@ -36,6 +36,7 @@ describe("userController", () => {
 
       assert.equal(res.statusCode, 200);
       assert.equal(res.body.success, true);
+      assert.equal(res.body.code, 200);
       assert.equal(res.body.data.name, "Alex");
     });
 

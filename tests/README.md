@@ -64,7 +64,7 @@ import { createInMemoryModel, buildUser, mockRequest, mockResponse, startTestSer
 
 | Helper | What it does |
 |---|---|
-| `createInMemoryModel(Model)` | A **real** model whose storage is in memory. Returns `{ model, auditLog, rows, seed }`. Enforces the schema's NOT NULL, lengths, UNIQUE and defaults, hides `sensitiveFields` in the audit log, and throws the same errors as the real model (`NotFoundError`, `ConflictError`, `DatabaseError`). Works for every model, so you never write a fake model |
+| `createInMemoryModel(Model)` | A **real** model whose storage is in memory. Returns `{ model, auditLog, rows, seed }`. Enforces the schema's NOT NULL, lengths, UNIQUE and defaults, hides `sensitiveFields` in the audit log, records `userId`, `action` and `requestId` from the audit context as `BaseModel` does, and throws the same errors as the real model (`NotFoundError`, `ConflictError`, `DatabaseError`). Works for every model, so you never write a fake model |
 | `buildUser(overrides)` | Valid user input with a unique email. Override only what matters to your test, for example `buildUser({ password: TEST_PASSWORD })`. Add a builder like it for each new resource |
 | `TEST_PASSWORD` | A password that meets the length rules |
 | `nextSequence()` | The next number in a sequence shared by all builders, for unique values in your own builders |

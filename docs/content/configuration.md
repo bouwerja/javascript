@@ -54,6 +54,8 @@ When the server starts, `src/config.js` checks every setting. If one is missing 
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Length of the window |
 | `LOGIN_RATE_LIMIT_MAX` | `10` | Sign-in attempts per IP address and email per window; `0` turns it off |
 | `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `900` | Length of the sign-in window |
+| `LOGIN_SLOWDOWN_AFTER_FAILURES` | `5` | Failed sign-ins in a row an account may have before its attempts are slowed (1 to 1000) |
+| `LOGIN_SLOWDOWN_MAX_SECONDS` | `300` | The longest an account waits between attempts; `0` turns the slowdown off. See [Rate limiting](rate-limiting#the-per-account-slowdown) |
 | `TRUST_PROXY` | `0` | Number of proxies in front of the app; `1` behind a load balancer or nginx |
 | `SCHEDULER_ENABLED` | `false` | Run scheduled jobs. Set to `true` in production |
 

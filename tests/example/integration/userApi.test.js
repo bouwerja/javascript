@@ -29,6 +29,7 @@ describe("Users API", () => {
 
       assert.equal(res.status, 401);
       assert.equal(res.body.success, false);
+      assert.equal(res.body.code, 401);
     });
 
     test("GET /users with an unknown token responds 401", async () => {
@@ -56,6 +57,7 @@ describe("Users API", () => {
       const res = await api.request("GET", "/users", { role: ROLES.USER });
 
       assert.equal(res.body.success, false);
+      assert.equal(res.body.code, 403);
       assert.equal(res.body.error.message, "You do not have permission to do this.");
     });
 

@@ -3,6 +3,7 @@ import { asc, lt } from "drizzle-orm";
 import { refreshTokens } from "../db/schema/refreshTokens.js";
 import { BaseModel } from "./baseModel.js";
 import { InvalidArgumentError, UnauthorizedError } from "../errors.js";
+import { identifyAuditUser } from "../utils/auditContext.js";
 
 /** How many expired tokens deleteExpired() removes per transaction. */
 export const EXPIRED_TOKEN_BATCH_SIZE = 1000;
@@ -16,13 +17,21 @@ export const EXPIRED_TOKEN_BATCH_SIZE = 1000;
  *
  * Rules:
  *   - Each token can be used once: rotate() marks it used and issues a new one.
+ *     Marking it used is a conditional update (WHERE used_at IS NULL AND
+ *     revoked_at IS NULL), so of two requests using the same token at the
+ *     same moment, exactly one succeeds.
  *   - If a token that was already used is presented again, someone may have
- *     stolen it, so every active token of that user is revoked.
+ *     stolen it, so every active token of that user is revoked. This includes
+ *     the losing request of two simultaneous uses, and the new token the
+ *     winning request was given: neither side keeps a session.
  *   - A token that was signed out (revoke) or revoked for another reason is
  *     simply refused; the user's other sessions are not affected.
  *   - Expired, revoked, unknown or malformed tokens throw UnauthorizedError.
  *   - Expired tokens are deleted every night by deleteExpired(), run by the
  *     job in src/jobs/tasks/deleteExpiredRefreshTokens.js.
+ *   - A matching token shows which user is acting, so rotate() and revoke()
+ *     record that user in the audit log for the changes they make, when the
+ *     request has no signed-in user (POST /auth/refresh and /auth/logout).
  */
 export class RefreshTokenModel extends BaseModel {
   constructor(db, table = refreshTokens) {
@@ -62,8 +71,7 @@ export class RefreshTokenModel extends BaseModel {
     const row = await this.#findMatching(token);
 
     if (row.usedAt) {
-      await this.revokeAllForUser(row.userId);
-      throw new UnauthorizedError("Refresh token has already been used");
+      await this.#reuseDetected(row.userId);
     }
     if (row.revokedAt) {
       throw new UnauthorizedError("Refresh token has been revoked");
@@ -72,9 +80,22 @@ export class RefreshTokenModel extends BaseModel {
       throw new UnauthorizedError("Refresh token has expired");
     }
 
-    const now = new Date();
-    await this.updateRecord(row.id, { usedAt: now, revokedAt: now });
+    // The replacement is stored BEFORE the old token is claimed. If another
+    // request claims the old token first, this request's revocation below
+    // runs after that claim, so it also revokes the other request's
+    // replacement (stored before its claim). Neither side keeps a session.
     const next = await this.issue(row.userId, lifetimeSeconds);
+
+    const now = new Date();
+    const claimed = await this.updateRecordIf(
+      row.id,
+      { usedAt: null, revokedAt: null },
+      { usedAt: now, revokedAt: now },
+    );
+    if (!claimed) {
+      // Used (or revoked) by another request since it was read above.
+      await this.#reuseDetected(row.userId);
+    }
 
     return { userId: row.userId, ...next };
   }
@@ -92,14 +113,14 @@ export class RefreshTokenModel extends BaseModel {
     return { userId: row.userId };
   }
 
-  /** Revokes every active refresh token of a user (sign out everywhere). */
+  /**
+   * Revokes every active refresh token of a user (sign out everywhere), with
+   * one UPDATE in one transaction: either every session ends or, if the
+   * database fails, none does and the error is thrown. Returns the number
+   * of tokens revoked.
+   */
   async revokeAllForUser(userId) {
-    const active = await this.findRowsBy({ userId, revokedAt: null });
-    const now = new Date();
-
-    for (const row of active) {
-      await this.updateRecord(row.id, { revokedAt: now });
-    }
+    return this.updateRecordsBy({ userId, revokedAt: null }, { revokedAt: new Date() });
   }
 
   /**
@@ -147,7 +168,17 @@ export class RefreshTokenModel extends BaseModel {
     return rows.map((row) => row.id);
   }
 
-  /** The stored row for a token, if the token's secret matches. */
+  /** A used token came back: sign the user out everywhere and refuse. */
+  async #reuseDetected(userId) {
+    await this.revokeAllForUser(userId);
+    throw new UnauthorizedError("Refresh token has already been used");
+  }
+
+  /**
+   * The stored row for a token, if the token's secret matches. The token's
+   * user becomes the user the audit log records, unless someone is already
+   * signed in (see identifyAuditUser).
+   */
   async #findMatching(token) {
     const { id, secret } = parseToken(token);
     const [row] = await this.findRowsBy({ id });
@@ -156,6 +187,7 @@ export class RefreshTokenModel extends BaseModel {
       throw new UnauthorizedError("Invalid refresh token");
     }
 
+    identifyAuditUser(row.userId);
     return row;
   }
 }

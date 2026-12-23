@@ -15,6 +15,10 @@ import {
   InvalidArgumentError,
   NotFoundError,
 } from "../../src/errors.js";
+import { runWithAuditContext } from "../../src/utils/auditContext.js";
+import { drizzle } from "drizzle-orm/mysql2";
+import { createMockPool } from "../../src/db/mockPool.js";
+import { logger } from "../../src/utils/logger.js";
 
 const USER_ROW = {
   id: 1,
@@ -204,6 +208,105 @@ describe("BaseModel", () => {
     });
   });
 
+  describe("updateRecordIf", () => {
+    test("updates and audits the row when it still matches, and returns true", async () => {
+      const db = fakeDb({ affectedRows: 1 });
+      const model = new UserModel(db);
+
+      const updated = await model.updateRecordIf(1, { roleId: 2 }, { roleId: 1 });
+
+      assert.equal(updated, true);
+      assert.deepEqual(db.calls, ["update", "insert"]);
+      assert.equal(db.inserted.at(-1).operationType, "UPDATE");
+    });
+
+    test("changes and audits nothing when the row no longer matches, and returns false", async () => {
+      const db = fakeDb({ affectedRows: 0 });
+      const model = new UserModel(db);
+
+      const updated = await model.updateRecordIf(1, { roleId: 2 }, { roleId: 1 });
+
+      assert.equal(updated, false);
+      assert.deepEqual(db.calls, ["update"]);
+      assert.equal(db.inserted.length, 0);
+    });
+
+    test("puts the criteria in the UPDATE's WHERE clause, so the check and the change are one statement", async (t) => {
+      const debug = t.mock.method(logger, "debug", () => {});
+      const model = new UserModel(drizzle(createMockPool(), { mode: "default" }));
+
+      await model.updateRecordIf(7, { roleId: null }, { name: "Alex" });
+
+      const statements = debug.mock.calls.map((call) => call.arguments[0]);
+      assert.ok(
+        statements.some((sql) =>
+          /^\[Database\] update `users` set `name` = ['"]Alex['"] where \(`users`.`id` = 7 and `users`.`role_id` is null\)$/.test(sql),
+        ),
+        statements.join("\n"),
+      );
+    });
+
+    test("needs at least one criterion, each a column of the table", async () => {
+      const model = new UserModel(fakeDb());
+
+      await assert.rejects(model.updateRecordIf(1, {}, { name: "x" }), {
+        name: InvalidArgumentError.name,
+        message: "[UserModel] updateRecordIf requires at least one field to match.",
+      });
+      await assert.rejects(model.updateRecordIf(1, { nope: 1 }, { name: "x" }), InvalidArgumentError);
+      await assert.rejects(model.updateRecordIf(1, { roleId: 2 }), InvalidArgumentError);
+    });
+  });
+
+  describe("updateRecordsBy", () => {
+    test("locks the matching rows, updates them with one statement and audits each, in one transaction", async () => {
+      const db = fakeDb({ rows: [{ id: 3 }, { id: 5 }] });
+      const model = new UserModel(db);
+
+      const updated = await model.updateRecordsBy({ roleId: 2 }, { roleId: 1 });
+
+      assert.equal(updated, 2);
+      assert.deepEqual(db.calls, ["select", "update", "insert"]); // lock rows, one update, audit
+      assert.deepEqual(
+        db.inserted.at(-1).map((row) => [row.operationType, row.primaryKeyId]),
+        [
+          ["UPDATE", 3],
+          ["UPDATE", 5],
+        ],
+      );
+    });
+
+    test("returns 0 and changes nothing when no row matches", async () => {
+      const db = fakeDb({ rows: [] });
+      const model = new UserModel(db);
+
+      assert.equal(await model.updateRecordsBy({ roleId: 2 }, { roleId: 1 }), 0);
+      assert.deepEqual(db.calls, ["select"]);
+    });
+
+    test("sends SELECT ... FOR UPDATE, then a single UPDATE for every row", async (t) => {
+      const debug = t.mock.method(logger, "debug", () => {});
+      const model = new UserModel(drizzle(createMockPool(), { mode: "default" }));
+
+      await model.updateRecordsBy({ roleId: 2 }, { roleId: 1 });
+
+      const statements = debug.mock.calls.map((call) => call.arguments[0]);
+      assert.match(statements[0], /^\[Database\] select `id` from `users` where `users`.`role_id` = 2 for update$/);
+      assert.equal(statements.filter((sql) => sql.startsWith("[Database] update")).length, 1);
+      assert.match(statements[1], /^\[Database\] update `users` set `role_id` = 1 where `users`.`id` in \(/);
+    });
+
+    test("refuses to run without criteria (it would update the whole table) or without changes", async () => {
+      const model = new UserModel(fakeDb());
+
+      await assert.rejects(model.updateRecordsBy({}, { roleId: 1 }), {
+        name: InvalidArgumentError.name,
+        message: "[UserModel] updateRecordsBy requires at least one field to match.",
+      });
+      await assert.rejects(model.updateRecordsBy({ roleId: 2 }, {}), InvalidArgumentError);
+    });
+  });
+
   describe("deleteRecords", () => {
     test("deletes the rows that exist and writes one audit row for each, in one transaction", async () => {
       const db = fakeDb({ rows: [{ id: 4 }, { id: 9 }] });
@@ -286,6 +389,52 @@ describe("BaseModel", () => {
   });
 
   describe("audit log", () => {
+    test("records the user, action and request id from the audit context", async () => {
+      const db = fakeDb({ rows: [USER_ROW] });
+      // Like a real driver: the transaction starts after a round trip to the database.
+      const transaction = db.transaction;
+      db.transaction = async (callback) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        return transaction(callback);
+      };
+      const model = new UserModel(db);
+
+      await runWithAuditContext({ userId: 5, action: "users.update", requestId: "req-9" }, () =>
+        model.update(1, { name: "Alex Smith" }),
+      );
+
+      const audit = db.inserted.at(-1);
+      assert.equal(audit.operationType, "UPDATE");
+      assert.deepEqual([audit.userId, audit.action, audit.requestId], [5, "users.update", "req-9"]);
+    });
+
+    test("records nobody for a change made outside a request or job", async () => {
+      const db = fakeDb({ rows: [USER_ROW] });
+      const model = new UserModel(db);
+
+      await model.update(1, { name: "Alex Smith" });
+
+      const audit = db.inserted.at(-1);
+      assert.deepEqual([audit.userId, audit.action, audit.requestId], [null, null, null]);
+    });
+
+    test("deleteRecords records the same user on every audit row", async () => {
+      const db = fakeDb({ rows: [{ id: 4 }, { id: 9 }] });
+      const model = new UserModel(db);
+
+      await runWithAuditContext({ userId: 0, action: "job:cleanup" }, () =>
+        model.deleteRecords([4, 9]),
+      );
+
+      assert.deepEqual(
+        db.inserted.at(-1).map((row) => [row.primaryKeyId, row.userId, row.action]),
+        [
+          [4, 0, "job:cleanup"],
+          [9, 0, "job:cleanup"],
+        ],
+      );
+    });
+
     test("hides sensitive fields but stores the rest", async () => {
       const db = fakeDb({ rows: [USER_ROW] });
       const model = new UserModel(db);

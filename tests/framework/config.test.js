@@ -152,6 +152,27 @@ describe("loadConfig", () => {
       );
     });
 
+    test("reads the per-account sign-in slowdown, with defaults of 5 failures and 300 seconds", () => {
+      const configured = loadConfig(
+        env({ NODE_ENV: "test", LOGIN_SLOWDOWN_AFTER_FAILURES: "3", LOGIN_SLOWDOWN_MAX_SECONDS: "0" }),
+      );
+      const defaults = loadConfig(env({ NODE_ENV: "test" }));
+
+      assert.deepEqual(configured.loginSlowdown, { afterFailures: 3, maxDelaySeconds: 0 });
+      assert.deepEqual(defaults.loginSlowdown, { afterFailures: 5, maxDelaySeconds: 300 });
+    });
+
+    test("rejects a slowdown that starts before the first failure, or a negative wait", () => {
+      assert.throws(
+        () => loadConfig(env({ NODE_ENV: "test", LOGIN_SLOWDOWN_AFTER_FAILURES: "0" })),
+        ConfigurationError,
+      );
+      assert.throws(
+        () => loadConfig(env({ NODE_ENV: "test", LOGIN_SLOWDOWN_MAX_SECONDS: "-5" })),
+        ConfigurationError,
+      );
+    });
+
     test("reads the login rate limit", () => {
       const config = loadConfig(
         env({ NODE_ENV: "test", LOGIN_RATE_LIMIT_MAX: "5", LOGIN_RATE_LIMIT_WINDOW_SECONDS: "60" }),

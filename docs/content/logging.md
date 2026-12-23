@@ -100,6 +100,16 @@ grep 3f2a6c1e-7d4b-4f8e-9a51-0c6e2b9d1f30 controller-2026-12-21.log 2026-12-21.l
 
 A server error (500) appears in both files: one line in the controller log, and the full error in the main log as `[ErrorHandler] POST /api/v1/invoices -> 500 (request 3f2a6c1e-...)`.
 
+The same id is stored with every change the request made, in `event_log.request_id`, together with the user (`user_id`) and the controller function (`action`). The controller log says what was asked for; `event_log` says which records changed:
+
+```sql
+SELECT event_date, operation_type, table_name, primary_key_id, change_data
+FROM event_log
+WHERE request_id = '3f2a6c1e-7d4b-4f8e-9a51-0c6e2b9d1f30';
+```
+
+See [Models](models#who-made-the-change).
+
 ### What is not in the controller log
 
 Only requests that reach a controller are recorded. These are refused before that, so they are not:

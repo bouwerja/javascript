@@ -100,9 +100,23 @@ node --env-file=.env.development src/jobs/tasks/sendInvoiceReminders.js
 
 `params` is then empty, which is why the example gives `afterDays` a default.
 
+## Who a job's changes are recorded against
+
+`runJob` runs every task as the jobs user, so you never pass a user to a model. Every change the task makes is recorded in `event_log` with:
+
+| Column | Value |
+|---|---|
+| `user_id` | `0`, which is `JOBS_USER_ID` in `src/constants/systemUsers.js` |
+| `action` | `job:` and the name given to `runJob`, for example `job:send-invoice-reminders` |
+| `request_id` | `NULL` (there is no request) |
+
+`0` is never the id of a real user, because MySQL numbers rows from 1. To record jobs as a real account instead, create a user without a password (it cannot sign in) and put its id in `JOBS_USER_ID`. Do not use `1`: the first user in a new database gets that id.
+
+This also applies when you run a task file by hand.
+
 ## The built-in job
 
-`delete-expired-refresh-tokens` (`src/jobs/tasks/deleteExpiredRefreshTokens.js`) runs every night at 02:30. It deletes refresh tokens that have expired, in batches of 1 000, and records each deletion in the audit log. Keep it in every project.
+`delete-expired-refresh-tokens` (`src/jobs/tasks/deleteExpiredRefreshTokens.js`) runs every night at 02:30. It deletes refresh tokens that have expired, in batches of 1 000, and records each deletion in the audit log as `job:delete-expired-refresh-tokens`. Keep it in every project.
 
 ## Good to know
 

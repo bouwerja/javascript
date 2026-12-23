@@ -241,6 +241,7 @@ curl -X POST {{apiUrl}}/invoices \
 ```json
 {
   "success": true,
+  "code": 201,
   "data": {
     "id": 1,
     "number": "INV-0001",

@@ -7,11 +7,13 @@ import {
   NotFoundError,
   UnsupportedOperationError,
 } from "../../src/errors.js";
+import { getAuditContext } from "../../src/utils/auditContext.js";
 
 /**
  * Creates a REAL model instance whose BaseModel storage methods (findById,
- * findAll, findRowsBy, insertRecord, updateRecord, deleteRecord, deleteRecords)
- * use in-memory tables. findOneBy and findAllBy are built on findRowsBy, so they work too.
+ * findAll, findRowsBy, insertRecord, updateRecord, updateRecordIf,
+ * updateRecordsBy, deleteRecord, deleteRecords) use in-memory tables.
+ * findOneBy and findAllBy are built on findRowsBy, so they work too.
  *
  * - The model's own code (normalisation, validation, toRecord) runs unchanged.
  * - The storage methods take the same arguments, return the same values and
@@ -19,7 +21,9 @@ import {
  *   ConflictError for a duplicate key, DatabaseError for other schema violations.
  * - Table rules are read from the Drizzle schema: auto-increment, defaults,
  *   NOT NULL, varchar length, UNIQUE columns and unique indexes.
- * - The audit log hides the model's sensitiveFields, as BaseModel does.
+ * - The audit log hides the model's sensitiveFields, as BaseModel does, and
+ *   records userId, action and requestId from the audit context, so tests can
+ *   check who a change is recorded against.
  * - Custom queries that use `this.db` directly are NOT emulated: they throw
  *   UnsupportedOperationError. Stub them with t.mock.method(...) or cover them
  *   in integration tests.
@@ -61,6 +65,7 @@ export function createInMemoryModel(ModelClass, ...extraConstructorArgs) {
       primaryKeyId: Number(primaryKeyId),
       changeData:
         changeData === undefined ? undefined : structuredClone(model.redactForAudit(changeData)),
+      ...getAuditContext(),
     });
   };
 
@@ -119,6 +124,42 @@ export function createInMemoryModel(ModelClass, ...extraConstructorArgs) {
       );
       audit("UPDATE", id, targetTable, payload);
       return present(row, targetTable);
+    },
+
+    // Like the database, checks the criteria and updates the row in one step,
+    // so of two calls at the same moment exactly one returns true.
+    async updateRecordIf(id, criteria, payload, targetTable = model.table) {
+      if (!id || !payload || typeof payload !== "object") {
+        throw new InvalidArgumentError(
+          `[${model.constructor.name}] updateRecordIf requires an id, criteria and a payload object.`,
+        );
+      }
+      const table = tableFor(targetTable);
+      const matches = table
+        .findBy(criteria, model.constructor.name, "updateRecordIf")
+        .some((row) => Number(row[table.primaryKey]) === Number(id));
+      if (!matches) return false;
+
+      table.update(id, payload, "Record already exists", resourceNameFor(targetTable));
+      audit("UPDATE", id, targetTable, payload);
+      return true;
+    },
+
+    async updateRecordsBy(criteria, payload, targetTable = model.table) {
+      if (!payload || typeof payload !== "object" || Object.keys(payload).length === 0) {
+        throw new InvalidArgumentError(
+          `[${model.constructor.name}] updateRecordsBy requires criteria and a payload object.`,
+        );
+      }
+      const table = tableFor(targetTable);
+      const ids = table
+        .findBy(criteria, model.constructor.name, "updateRecordsBy")
+        .map((row) => row[table.primaryKey]);
+      for (const id of ids) {
+        table.update(id, payload, "Record already exists", resourceNameFor(targetTable));
+        audit("UPDATE", id, targetTable, payload);
+      }
+      return ids.length;
     },
 
     async deleteRecord(id, targetTable = model.table) {
@@ -269,11 +310,11 @@ function createInMemoryTable(drizzleTable) {
       return [...rows.values()];
     },
 
-    findBy(criteria, modelName) {
+    findBy(criteria, modelName, method = "findRowsBy") {
       const entries = Object.entries(criteria ?? {});
       if (entries.length === 0) {
         throw new InvalidArgumentError(
-          `[${modelName}] findRowsBy requires at least one field to match.`,
+          `[${modelName}] ${method} requires at least one field to match.`,
         );
       }
       for (const [field] of entries) {

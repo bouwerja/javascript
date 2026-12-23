@@ -3,7 +3,7 @@ import cors from "cors";
 import helmet from "helmet";
 import { createApiRouter } from "./routes/index.js";
 import { ConfigurationError, MissingDependencyError, NotFoundError } from "./errors.js";
-import { DEFAULT_LOGIN_RATE_LIMIT, DEFAULT_RATE_LIMIT } from "./config.js";
+import { DEFAULT_LOGIN_RATE_LIMIT, DEFAULT_LOGIN_SLOWDOWN, DEFAULT_RATE_LIMIT } from "./config.js";
 import {
   createAuthMiddleware,
   createJwtVerifier,
@@ -11,6 +11,7 @@ import {
 } from "./middleware/auth.js";
 import { createRateLimiter } from "./middleware/rateLimit.js";
 import { errorHandler } from "./middleware/errorHandler.js";
+import { createLoginSlowdown } from "./utils/loginSlowdown.js";
 import { createTokenService } from "./utils/tokens.js";
 import { createHealthHandler } from "./health/index.js";
 
@@ -55,6 +56,7 @@ export function createApp({ models, config = {}, authenticate, documentation, he
     apiTokens = [],
     rateLimit = DEFAULT_RATE_LIMIT,
     loginRateLimit = DEFAULT_LOGIN_RATE_LIMIT,
+    loginSlowdown = DEFAULT_LOGIN_SLOWDOWN,
     trustProxy = 0,
     jwt,
   } = config;
@@ -106,6 +108,8 @@ export function createApp({ models, config = {}, authenticate, documentation, he
         // Counted per IP address and email, so people sharing an office IP
         // address do not use up each other's attempts.
         loginRateLimit: createRateLimiter({ ...loginRateLimit, keyGenerator: loginKey }),
+        // Per account, from every IP address; slows repeated failures, never locks.
+        loginSlowdown: createLoginSlowdown(loginSlowdown),
       },
     }),
   );

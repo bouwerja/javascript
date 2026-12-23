@@ -19,7 +19,7 @@ throw new NotFoundError("Invoice"); // message: "Invoice not found"
 That is all. You never build an error response yourself, in controllers, models or anywhere else. The error handler in `src/middleware/errorHandler.js` catches every thrown error and sends:
 
 ```json
-{ "success": false, "error": { "message": "Name is required" } }
+{ "success": false, "code": 400, "error": { "message": "Name is required" } }
 ```
 
 ## Errors the client is told about (4xx)

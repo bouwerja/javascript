@@ -21,7 +21,7 @@ A starting point for Node.js APIs. You copy the repository to start a new projec
 
 - **Sign-in** with email and password, short-lived access tokens and refresh tokens. See [Authentication](authentication).
 - **Roles**: every endpoint has a list of the roles allowed to call it. See [Routes and roles](routes-and-roles).
-- **Audited data**: every insert, update and delete is recorded in the `event_log` table. See [Models](models).
+- **Audited data**: every insert, update and delete is recorded in the `event_log` table, with the user and the controller function or job that made it. See [Models](models#the-audit-log).
 - **One error format**: throw an error class and the client gets the right status code and message. See [Errors](errors).
 - **Logging** to the console in development and to files in production, with every request recorded in its own controller log so you can trace what a user did and when. See [Logging](logging).
 - **Rate limiting** on every endpoint, with a stricter limit on sign-in. See [Rate limiting](rate-limiting).

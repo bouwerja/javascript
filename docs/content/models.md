@@ -36,10 +36,12 @@ Every model inherits these. None of them returns `null`: a missing record is alw
 | `findRowsBy({ id })` | The matching raw rows, without `toRecord()`; for use inside models only | `DatabaseError` |
 | `insertRecord(payload)` | The new record | `ConflictError` for a duplicate, otherwise `DatabaseError` |
 | `updateRecord(id, changes)` | The updated record | `NotFoundError`, `ConflictError` or `DatabaseError` |
+| `updateRecordIf(id, { usedAt: null }, changes)` | `true` if the row still matched and was updated, `false` if not (nothing changed or audited) | `ConflictError` or `DatabaseError` |
+| `updateRecordsBy({ userId: 7 }, changes)` | How many rows were updated, with one `UPDATE` in one transaction | `ConflictError` or `DatabaseError` |
 | `deleteRecord(id)` | Nothing | `NotFoundError` or `DatabaseError` |
 | `deleteRecords([id, ...])` | How many were deleted; missing ids are skipped | `DatabaseError` |
 
-In `findOneBy`, `findAllBy` and `findRowsBy`, every key must be a column of the table, and `null` matches `NULL`:
+In `findOneBy`, `findAllBy`, `findRowsBy`, `updateRecordIf` and `updateRecordsBy`, every key must be a column of the table, and `null` matches `NULL`:
 
 ```js
 const drafts = await invoiceModel.findAllBy({ status: "draft" });
@@ -131,16 +133,69 @@ Every `insertRecord`, `updateRecord`, `deleteRecord` and `deleteRecords` call al
 
 | Column | Example |
 |---|---|
+| `event_date` | When the change was made |
 | `db_schema` | `InvoiceModel` (the model that made the change) |
 | `table_name` | `invoices` |
 | `operation_type` | `INSERT`, `UPDATE` or `DELETE` |
 | `primary_key_id` | `42` |
 | `change_data` | The fields that were written (empty for deletes) |
+| `user_id` | `7`: the signed-in user who made the change |
+| `action` | `invoices.create`: the controller function or job that made it |
+| `request_id` | The request's `X-Request-Id`, the same id as its line in the [controller log](logging#the-controller-log) |
 
 Fields that must never appear in the log, such as password hashes, go in `sensitiveFields`. The log then records that they changed, as `"[REDACTED]"`, but not their value:
 
 ```js
 super(db, table, { resourceName: "User", sensitiveFields: ["passwordHash"] });
+```
+
+### Who made the change
+
+You never pass a user to a model. Every controller handler and every scheduled job runs inside an **audit context** that holds the user, the action and the request id, and `BaseModel` reads it when it writes the audit row. The context follows the code through every `await`, so requests running at the same time never mix.
+
+| The change is made by | `user_id` | `action` | `request_id` |
+|---|---|---|---|
+| A signed-in user (JWT) | Their id | `invoices.create` | The request's id |
+| A static API token (`API_TOKENS`) | `NULL`: the token has no user | `invoices.create` | The request's id |
+| Signing in, refreshing or signing out | The user signing in | `auth.login`, `auth.refresh`, `auth.logout` | The request's id |
+| A scheduled job | `0` (`JOBS_USER_ID`) | `job:send-invoice-reminders` | `NULL` |
+| Anything else (`npm run scripting`, code outside a handler) | `NULL` | `NULL` | `NULL` |
+
+`JOBS_USER_ID` is in `src/constants/systemUsers.js`. It is `0` because MySQL never gives 0 to a row it numbers itself, so a job's change can never be mistaken for a person's.
+
+What did user 7 change on 21 December?
+
+```sql
+SELECT event_date, action, operation_type, table_name, primary_key_id, change_data
+FROM event_log
+WHERE user_id = 7 AND event_date >= '2026-12-21' AND event_date < '2026-12-22'
+ORDER BY id;
+```
+
+> After adding these columns to an existing database, run `npm run db:generate` and `npm run db:migrate`. Until then, `/health` reports the three missing columns.
+
+## Changing a row only if nothing else has
+
+Reading a row, checking it in JavaScript and then updating it leaves a gap: two requests can both read "unused" and both update. `updateRecordIf` puts the check in the `UPDATE` itself, so the database checks and changes the row in one step, and of two requests at the same moment exactly one gets `true`:
+
+```js
+async markPaid(id) {
+  // UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ? AND status = 'sent'
+  const paid = await this.updateRecordIf(id, { status: "sent" }, { status: "paid", paidAt: new Date() });
+  if (!paid) {
+    throw new ConflictError("This invoice is not waiting for payment");
+  }
+}
+```
+
+`RefreshTokenModel.rotate()` uses it to make each refresh token work once.
+
+## Updating many rows
+
+`updateRecordsBy(criteria, changes)` updates every matching row with one `UPDATE`, in one transaction with one audit row per row, so either all of them change or none do. It refuses to run without criteria, so it can never update a whole table by mistake. Use it for small sets (a user's sessions, an invoice's lines); for thousands of rows, work in batches.
+
+```js
+await this.updateRecordsBy({ invoiceId: 42, status: "draft" }, { status: "sent" });
 ```
 
 ## Deleting many rows
@@ -163,6 +218,16 @@ const invoices = new InvoiceModel(db);
 ```
 
 Inside a scheduled job, use the `db` that `runJob` gives you instead. See [Scheduled jobs](scheduled-jobs).
+
+Changes made outside a request handler or a job, such as in `npm run scripting`, are recorded with no user. To record them against someone, run the code inside an audit context:
+
+```js
+import { runWithAuditContext } from "../src/utils/auditContext.js";
+
+await runWithAuditContext({ userId: 7, action: "script:import-invoices" }, () =>
+  invoices.create({ ... }),
+);
+```
 
 ## Models for external services
 

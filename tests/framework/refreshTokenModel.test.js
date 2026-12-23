@@ -72,6 +72,80 @@ describe("RefreshTokenModel", () => {
       assert.ok(rows().every((row) => row.revokedAt instanceof Date));
     });
 
+    test("two requests using the same token at the same moment: one succeeds, one is refused, and no session survives", async (t) => {
+      // Both orders, because either request may reach the database first, and
+      // with slow writes, as a busy database would have.
+      for (const [winnerFirst, slowWrites] of [
+        [true, false],
+        [false, false],
+        [true, true],
+        [false, true],
+      ]) {
+        const { model, rows } = setup();
+        const { token } = await model.issue(USER_ID, LIFETIME);
+        const otherSession = await model.issue(USER_ID, LIFETIME);
+        if (slowWrites) {
+          const insertRecord = model.insertRecord.bind(model);
+          t.mock.method(model, "insertRecord", async (...args) => {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return insertRecord(...args);
+          });
+        }
+
+        const calls = [model.rotate(token, LIFETIME), model.rotate(token, LIFETIME)];
+        const results = await Promise.allSettled(winnerFirst ? calls : calls.reverse());
+
+        assert.deepEqual(results.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
+        const refused = results.find((result) => result.status === "rejected").reason;
+        assert.equal(refused.message, "Refresh token has already been used");
+        // The winner's new token, the loser's and every other session are revoked.
+        assert.ok(rows().every((row) => row.revokedAt instanceof Date));
+        await assert.rejects(model.rotate(otherSession.token, LIFETIME), UnauthorizedError);
+      }
+    });
+
+    test("claims the token with a conditional update: unused and not revoked", async (t) => {
+      const { model } = setup();
+      const { token } = await model.issue(USER_ID, LIFETIME);
+      const updateRecordIf = t.mock.method(model, "updateRecordIf");
+
+      await model.rotate(token, LIFETIME);
+
+      assert.equal(updateRecordIf.mock.callCount(), 1);
+      const [id, criteria, changes] = updateRecordIf.mock.calls[0].arguments;
+      assert.equal(id, Number(token.split(".")[0]));
+      assert.deepEqual(criteria, { usedAt: null, revokedAt: null });
+      assert.ok(changes.usedAt instanceof Date && changes.revokedAt instanceof Date);
+    });
+
+    test("treats 'nothing updated' as reuse: every token of the user is revoked", async (t) => {
+      const { model, rows } = setup();
+      const { token } = await model.issue(USER_ID, LIFETIME);
+      await model.issue(USER_ID, LIFETIME);
+      // Another request claimed the token between this request's checks and its claim.
+      t.mock.method(model, "updateRecordIf", async () => false);
+
+      await assert.rejects(model.rotate(token, LIFETIME), {
+        name: UnauthorizedError.name,
+        message: "Refresh token has already been used",
+      });
+      assert.ok(rows().every((row) => row.revokedAt instanceof Date));
+    });
+
+    test("stores the replacement before claiming the old token", async (t) => {
+      const { model } = setup();
+      const { token } = await model.issue(USER_ID, LIFETIME);
+      const order = [];
+      const issue = model.issue.bind(model);
+      const updateRecordIf = model.updateRecordIf.bind(model);
+      t.mock.method(model, "issue", async (...args) => (order.push("issue"), issue(...args)));
+      t.mock.method(model, "updateRecordIf", async (...args) => (order.push("claim"), updateRecordIf(...args)));
+
+      await model.rotate(token, LIFETIME);
+
+      assert.deepEqual(order, ["issue", "claim"]);
+    });
+
     test("rejects an expired token", async (t) => {
       t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
       const { model } = setup();
@@ -125,15 +199,48 @@ describe("RefreshTokenModel", () => {
   });
 
   describe("revokeAllForUser", () => {
-    test("revokes only that user's active tokens", async () => {
+    test("revokes only that user's active tokens, and returns how many", async () => {
       const { model } = setup();
       const mine = await model.issue(USER_ID, LIFETIME);
+      await model.issue(USER_ID, LIFETIME);
       const theirs = await model.issue(USER_ID + 1, LIFETIME);
 
-      await model.revokeAllForUser(USER_ID);
+      assert.equal(await model.revokeAllForUser(USER_ID), 2);
 
       await assert.rejects(model.rotate(mine.token, LIFETIME), UnauthorizedError);
       assert.equal((await model.rotate(theirs.token, LIFETIME)).userId, USER_ID + 1);
+    });
+
+    test("uses one updateRecordsBy call: all of the user's active tokens in one statement", async (t) => {
+      const { model, auditLog } = setup();
+      await model.issue(USER_ID, LIFETIME);
+      await model.issue(USER_ID, LIFETIME);
+      const updateRecord = t.mock.method(model, "updateRecord");
+      const updateRecordsBy = t.mock.method(model, "updateRecordsBy");
+      const before = auditLog.length;
+
+      await model.revokeAllForUser(USER_ID);
+
+      assert.equal(updateRecordsBy.mock.callCount(), 1);
+      assert.equal(updateRecord.mock.callCount(), 0);
+      const [criteria, changes] = updateRecordsBy.mock.calls[0].arguments;
+      assert.deepEqual(criteria, { userId: USER_ID, revokedAt: null });
+      assert.ok(changes.revokedAt instanceof Date);
+      assert.equal(auditLog.length - before, 2); // one audit row per revoked token
+    });
+
+    test("sends one UPDATE for every token of the user, after locking them", async (t) => {
+      const debug = t.mock.method(logger, "debug", () => {});
+      const model = new RefreshTokenModel(drizzle(createMockPool(), { mode: "default" }));
+
+      await model.revokeAllForUser(USER_ID);
+
+      const statements = debug.mock.calls.map((call) => call.arguments[0]);
+      assert.match(
+        statements[0],
+        /^\[Database\] select `id` from `refresh_tokens` where \(`refresh_tokens`.`user_id` = 7 and `refresh_tokens`.`revoked_at` is null\) for update$/,
+      );
+      assert.equal(statements.filter((sql) => sql.startsWith("[Database] update")).length, 1);
     });
   });
 

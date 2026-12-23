@@ -1,6 +1,7 @@
 import { and, eq, getTableColumns, getTableName, inArray, isNull } from "drizzle-orm";
 import { eventLog } from "../db/schema/eventLog.js";
 import { isPoolQueueFull, isQueryTimeout } from "../db/limits.js";
+import { getAuditContext } from "../utils/auditContext.js";
 import {
   AbstractClassError,
   AppError,
@@ -31,6 +32,9 @@ import {
  *   findRowsBy({ field: value }, table?)         -> the matching raw rows, for use inside models
  *   insertRecord(payload, table?, options?)      -> the inserted record
  *   updateRecord(id, payload, table?, options?)  -> the updated record
+ *   updateRecordIf(id, criteria, payload, table?) -> true if the row still matched
+ *                                                   criteria and was updated, else false
+ *   updateRecordsBy(criteria, payload, table?)   -> the number of rows updated
  *   deleteRecord(id, table?)                     -> nothing
  *   deleteRecords(ids, table?)                   -> the number of rows deleted
  *
@@ -42,7 +46,11 @@ import {
  *   DatabaseError          any other database failure
  *
  * Every insert, update and delete is written to the event_log table in the
- * same transaction, so a failed change leaves no audit row behind. Fields
+ * same transaction, so a failed change leaves no audit row behind. Each audit
+ * row also records who made the change (user_id), the controller function or
+ * job that made it (action) and the request id, read from the audit context
+ * (src/utils/auditContext.js) that BaseController and runJob() set up, so
+ * no method here takes a user argument. Fields
  * named in `sensitiveFields` (for example password hashes) are written to the
  * audit log as "[REDACTED]", so the log records that they changed but not
  * their values:
@@ -186,6 +194,84 @@ export class BaseModel {
     return this.findById(id, targetTable);
   }
 
+  /**
+   * Updates the row only if it still matches `criteria`, in one statement:
+   *
+   *   UPDATE ... SET ... WHERE id = ? AND used_at IS NULL
+   *
+   * The database checks and changes the row in one step, so when two requests
+   * try at the same moment, exactly one succeeds. Use it to claim something
+   * once (a single-use token, a job, a payment):
+   *
+   *   const claimed = await this.updateRecordIf(id, { usedAt: null }, { usedAt: new Date() });
+   *
+   * Returns true if the row was updated (and audited), false if no row with
+   * this id matches the criteria any more (nothing is changed or audited).
+   * In `criteria`, each field must be a column of the table; null matches NULL.
+   */
+  async updateRecordIf(id, criteria, payload, targetTable = this.table) {
+    if (!id || !payload || typeof payload !== "object") {
+      throw new InvalidArgumentError(
+        `[${this.constructor.name}] updateRecordIf requires an id, criteria and a payload object.`,
+      );
+    }
+    const conditions = this.#conditionsFor(criteria, targetTable, "updateRecordIf");
+
+    return this.runQuery(() =>
+      this.db.transaction(async (tx) => {
+        const [result] = await tx
+          .update(targetTable)
+          .set(payload)
+          .where(and(eq(targetTable.id, id), ...conditions));
+
+        if (result.affectedRows === 0) return false;
+
+        await this.#audit(tx, "UPDATE", id, targetTable, payload);
+        return true;
+      }),
+    );
+  }
+
+  /**
+   * Updates every row matching `criteria` with one UPDATE statement, in one
+   * transaction with one audit row per updated row, so either all of them
+   * change or none do. Returns the number of rows updated (0 if none match).
+   *
+   *   await this.updateRecordsBy({ userId: 7, revokedAt: null }, { revokedAt: new Date() });
+   *
+   * The matching rows are locked first, so the audit log lists exactly the
+   * rows this call changed. Meant for small sets (a user's sessions, an
+   * invoice's lines); for thousands of rows, work in batches.
+   */
+  async updateRecordsBy(criteria, payload, targetTable = this.table) {
+    if (!payload || typeof payload !== "object" || Object.keys(payload).length === 0) {
+      throw new InvalidArgumentError(
+        `[${this.constructor.name}] updateRecordsBy requires criteria and a payload object.`,
+      );
+    }
+    const conditions = this.#conditionsFor(criteria, targetTable, "updateRecordsBy");
+
+    return this.runQuery(() =>
+      this.db.transaction(async (tx) => {
+        const found = await tx
+          .select({ id: targetTable.id })
+          .from(targetTable)
+          .where(and(...conditions))
+          .for("update");
+
+        if (found.length === 0) return 0;
+
+        const ids = found.map((row) => row.id);
+        await tx.update(targetTable).set(payload).where(inArray(targetTable.id, ids));
+        await tx
+          .insert(eventLog)
+          .values(ids.map((id) => this.#auditRow("UPDATE", id, targetTable, payload)));
+
+        return ids.length;
+      }),
+    );
+  }
+
   async deleteRecord(id, targetTable = this.table) {
     if (!id) {
       throw new InvalidArgumentError(`[${this.constructor.name}] deleteRecord requires an id.`);
@@ -270,11 +356,11 @@ export class BaseModel {
     return targetTable === this.table ? this.resourceName : "Record";
   }
 
-  #conditionsFor(criteria, targetTable) {
+  #conditionsFor(criteria, targetTable, method = "findRowsBy") {
     const entries = Object.entries(criteria ?? {});
     if (entries.length === 0) {
       throw new InvalidArgumentError(
-        `[${this.constructor.name}] findRowsBy requires at least one field to match.`,
+        `[${this.constructor.name}] ${method} requires at least one field to match.`,
       );
     }
 
@@ -290,18 +376,23 @@ export class BaseModel {
     });
   }
 
-  async #audit(tx, action, recordId, targetTable, details) {
-    await tx.insert(eventLog).values(this.#auditRow(action, recordId, targetTable, details));
+  async #audit(tx, operationType, recordId, targetTable, details) {
+    await tx.insert(eventLog).values(this.#auditRow(operationType, recordId, targetTable, details));
   }
 
   // `details` is left out for deletes, so change_data is stored as NULL.
-  #auditRow(action, recordId, targetTable, details) {
+  // userId, action and requestId come from the audit context.
+  #auditRow(operationType, recordId, targetTable, details) {
+    const { userId, action, requestId } = getAuditContext();
     return {
-      operationType: action,
-      dbSchema: this.constructor.name,
+      operationType,
+      codeSchema: this.constructor.name,
       tableName: getTableName(targetTable),
       primaryKeyId: Number(recordId),
       changeData: this.redactForAudit(details),
+      userId,
+      action,
+      requestId,
     };
   }
 }

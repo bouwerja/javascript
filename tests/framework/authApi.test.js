@@ -88,6 +88,60 @@ describe("Auth API", () => {
     });
   });
 
+  describe("per-account slowdown (LOGIN_SLOWDOWN_*)", () => {
+    const SLOW_AFTER_TWO = { loginSlowdown: { afterFailures: 2, maxDelaySeconds: 60 } };
+
+    test("after the allowed failures, the account must wait; the right password works once it has", async (t) => {
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      await api.close();
+      api = await startTestServer({ config: SLOW_AFTER_TWO });
+      user = await api.models.user.create(
+        buildUser({ email: "alex@example.com", password: TEST_PASSWORD }),
+      );
+
+      await login("alex@example.com", "guess-number-one");
+      await login("alex@example.com", "guess-number-two");
+      const tooSoon = await login(); // the right password, but too soon: not checked
+
+      assert.equal(tooSoon.status, 429);
+      assert.equal(tooSoon.body.code, 429);
+      assert.equal(tooSoon.headers.get("retry-after"), "1");
+      assert.equal(tooSoon.body.error.message, "Too many failed sign-ins. Please wait 1 second and try again.");
+
+      t.mock.timers.tick(1000);
+      const afterWaiting = await login();
+
+      assert.equal(afterWaiting.status, 200);
+    });
+
+    test("is the same for an email that has no account, so it reveals nothing", async () => {
+      await api.close();
+      api = await startTestServer({ config: SLOW_AFTER_TWO });
+
+      await login("nobody@example.com", "guess-number-one");
+      await login("nobody@example.com", "guess-number-two");
+      const third = await login("nobody@example.com", "guess-number-three");
+
+      assert.equal(third.status, 429);
+      assert.match(third.body.error.message, /^Too many failed sign-ins/);
+    });
+
+    test("never slows an address the account has signed in from, so an attacker cannot keep the owner out", async () => {
+      await api.close();
+      api = await startTestServer({ config: SLOW_AFTER_TWO });
+      user = await api.models.user.create(
+        buildUser({ email: "alex@example.com", password: TEST_PASSWORD }),
+      );
+      assert.equal((await login()).status, 200); // the test client's address is now known
+
+      const attempts = [];
+      for (let i = 0; i < 4; i++) attempts.push((await login("alex@example.com", `typo-${i}`)).status);
+
+      assert.deepEqual(attempts, [401, 401, 401, 401]);
+      assert.equal((await login()).status, 200);
+    });
+  });
+
   describe("access tokens", () => {
     test("an expired access token responds 401 'Token has expired'", async (t) => {
       t.mock.timers.enable({ apis: ["Date"], now: Date.now() });

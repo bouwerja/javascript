@@ -118,7 +118,7 @@ INFO  [Database] Up to 10 connection(s); up to 100 request(s) waiting for one; q
 
 | Table | Why |
 |---|---|
-| `event_log` | The audit log. `BaseModel` writes a row here for every change |
+| `event_log` | The audit log. `BaseModel` writes a row here for every change, with the user, action and request that made it. See [Models](models#the-audit-log) |
 | `users` | Sign-in, and each user's role |
 | `refresh_tokens` | Sign-in sessions. Deleted with their user, and every night once expired |
 
